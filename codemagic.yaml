@@ -1,1 +1,242 @@
 
+workflows:
+  jarvis_frame:
+    name: Jarvis Frame Android
+    environment:
+      flutter: stable
+    scripts:
+      - name: Generate Flutter app and files
+        script: |
+          rm -rf app && mkdir app && cd app
+          flutter create --org com.yourcompany jarvis_frame
+          cd jarvis_frame
+
+          # pubspec with needed packages (BLE, Frame helpers, STT, TTS, HTTP)
+          cat > pubspec.yaml << 'EOF'
+          name: jarvis_frame
+          description: Jarvis-style assistant for Brilliant Labs Frame (Android)
+          publish_to: "none"
+          version: 1.0.0+1
+          environment:
+            sdk: ">=3.4.0 <4.0.0"
+          dependencies:
+            flutter:
+              sdk: flutter
+            flutter_blue_plus:
+            simple_frame_app:
+            speech_to_text:
+            flutter_tts:
+            http:
+            permission_handler:
+            url_launcher:
+          dev_dependencies:
+            flutter_lints:
+            flutter_test:
+              sdk: flutter
+          flutter:
+            uses-material-design: true
+            assets:
+              - packages/simple_frame_app/lua/battery.min.lua
+              - packages/simple_frame_app/lua/data.min.lua
+              - packages/simple_frame_app/lua/code.min.lua
+              - packages/simple_frame_app/lua/plain_text.min.lua
+              - packages/simple_frame_app/lua/sprite.min.lua
+              - assets/frame_app.lua
+          EOF
+
+          # Frameside minimal HUD: shows whatever text we send
+          mkdir -p assets
+          cat > assets/frame_app.lua << 'EOF'
+          local display = frame.display
+          local data = require 'data'
+          local TEXT_MSG = 0x12
+          local function show_text(s)
+            display.clear()
+            display.text(8, 40, s, 1)
+            display.show()
+          end
+          while true do
+            frame.sleep(50)
+            local msg = data.app_data[TEXT_MSG]
+            if msg ~= nil and msg.text ~= nil then
+              show_text(msg.text)
+              data.app_data[TEXT_MSG] = nil
+            end
+          end
+          EOF
+
+          # Android 12+ Bluetooth + mic + internet permissions
+          cat > android/app/src/main/AndroidManifest.xml << 'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.yourcompany.jarvis_frame">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <!-- BLE permissions: Android 12+ uses runtime BLUETOOTH_SCAN/CONNECT -->
+            <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+            <uses-permission android:name="android.permission.RECORD_AUDIO" />
+            <application
+              android:label="Jarvis Frame"
+              android:name="${applicationName}"
+              android:icon="@mipmap/ic_launcher"
+              android:usesCleartextTraffic="true">
+              <activity
+                android:name=".MainActivity"
+                android:exported="true"
+                android:launchMode="singleTop"
+                android:theme="@style/LaunchTheme"
+                android:configChanges="keyboard|keyboardHidden|orientation|screenSize|uiMode|screenLayout|smallestScreenSize|density|layoutDirection|locale|fontScale|navigation"
+                android:hardwareAccelerated="true"
+                android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          # App code: scan/connect to "Frame", push-to-talk → STT → LLM → TTS → HUD
+          cat > lib/main.dart << 'EOF'
+          import 'dart:async';
+          import 'dart:convert';
+          import 'package:flutter/material.dart';
+          import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+          import 'package:simple_frame_app/simple_frame_app.dart';
+          import 'package:speech_to_text/speech_to_text.dart' as stt;
+          import 'package:flutter_tts/flutter_tts.dart';
+          import 'package:http/http.dart' as http;
+
+          const int TEXT_MSG = 0x12;
+
+          void main() => runApp(const App());
+
+          class App extends StatefulWidget {
+            const App({super.key});
+            @override State<App> createState() => _AppState();
+          }
+
+          class _AppState extends State<App> {
+            final stt.SpeechToText sttEngine = stt.SpeechToText();
+            final FlutterTts tts = FlutterTts();
+            FrameDevice? frame;
+            String status = 'Disconnected';
+            bool scanning = false;
+
+            @override
+            void initState() {
+              super.initState();
+              tts.setSpeechRate(0.9);
+            }
+
+            Future<void> connectFrame() async {
+              if (scanning) return;
+              setState(() { scanning = true; status = 'Scanning…'; });
+              try {
+                await FlutterBluePlus.startScan(timeout: const Duration(seconds: 5));
+                BluetoothDevice? dev;
+                await for (final results in FlutterBluePlus.scanResults) {
+                  for (final r in results) {
+                    final name = r.device.platformName.toLowerCase();
+                    if (name.contains('frame')) { dev = r.device; break; }
+                  }
+                  if (dev != null) break;
+                }
+                await FlutterBluePlus.stopScan();
+                if (dev == null) { setState(() { status = 'Frame not found'; scanning = false; }); return; }
+                await dev!.connect(autoConnect: false);
+                final f = await FrameDevice.fromDevice(dev!);
+                setState(() { frame = f; status = 'Connected'; scanning = false; });
+                await sendHud("JARVIS online");
+              } catch (e) {
+                setState(() { status = 'Connect error: $e'; scanning = false; });
+              }
+            }
+
+            Future<void> sendHud(String text) async {
+              final f = frame; if (f == null) return;
+              await f.sendMessage(TxPlainText(msgCode: TEXT_MSG, text: text));
+            }
+
+            Future<String?> listenOnce() async {
+              final ok = await sttEngine.initialize();
+              if (!ok) return null;
+              final c = Completer<String?>();
+              sttEngine.listen(
+                onResult: (res) { if (res.finalResult) c.complete(res.recognizedWords); },
+                listenFor: const Duration(seconds: 6),
+                pauseFor: const Duration(seconds: 1),
+                partialResults: true,
+                localeId: 'en_US',
+              );
+              return c.future.timeout(const Duration(seconds: 8), onTimeout: () { sttEngine.stop(); return null; });
+            }
+
+            Future<String> callLLM(String userText) async {
+              // TODO: Replace this with your real endpoint & key
+              final uri = Uri.parse("https://example.com/llm");
+              try {
+                final resp = await http.post(uri,
+                  headers: {"Content-Type":"application/json"},
+                  body: jsonEncode({"messages":[{"role":"user","content":userText}]}));
+                if (resp.statusCode == 200) {
+                  final data = jsonDecode(resp.body);
+                  return (data["choices"]?[0]?["message"]?["content"] ?? "Okay.").toString();
+                }
+              } catch (_) {}
+              return "Okay.";
+            }
+
+            Future<void> handlePushToTalk() async {
+              final heard = await listenOnce();
+              if (heard == null || heard.isEmpty) return;
+              await sendHud("⌛ $heard");
+              final reply = await callLLM(heard);
+              await tts.speak(reply);
+              await sendHud(reply);
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                home: Scaffold(
+                  appBar: AppBar(title: const Text('Jarvis Frame'), actions: [
+                    IconButton(icon: const Icon(Icons.bluetooth), onPressed: connectFrame)
+                  ]),
+                  body: Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(status),
+                        const SizedBox(height: 20),
+                        ElevatedButton.icon(
+                          onPressed: handlePushToTalk,
+                          icon: const Icon(Icons.mic),
+                          label: const Text('Push to talk'),
+                        ),
+                        const SizedBox(height: 12),
+                        ElevatedButton(
+                          onPressed: () => sendHud("Hello, Frame!"),
+                          child: const Text('Send HUD text'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+          EOF
+
+          flutter pub get
+          flutter build apk --release
+
+      - name: Move artifact
+        script: |
+          mkdir -p $CM_BUILD_DIR/artifacts
+          cp build/app/outputs/flutter-apk/app-release.apk $CM_BUILD_DIR/artifacts/
+
+    artifacts:
+      - artifacts/app-release.apk
